@@ -452,11 +452,29 @@ void check_invalid_mmaps(void)
     fail_unless(addr == MAP_FAILED);
     fail_unless(errno == ENOMEM);
 
+    /* Attempt to protect a length that wraps to zero when rounded up.  */
+    fail_unless(mprotect(NULL, SIZE_MAX, PROT_NONE) == -1);
+    fail_unless(errno == ENOMEM);
+
     /* Attempt to remap a region which exceeds the bounds of memory. */
     addr = mremap((void *)((uintptr_t)pagesize * 10), SIZE_MAX & ~(size_t)pagemask, pagesize, 0);
     fprintf(stdout, "%s mremap addr=%p errno=%d\n", __func__, (void *)addr, errno);
     fail_unless(addr == MAP_FAILED);
     fail_unless(errno == EFAULT);
+
+    /* A new size which is, or rounds up to, zero is invalid. */
+    addr = mmap(NULL, pagesize, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    fail_unless(addr != MAP_FAILED);
+    errno = 0;
+    fail_unless(mremap(addr, pagesize, 0, MREMAP_MAYMOVE) == MAP_FAILED);
+    fail_unless(errno == EINVAL);
+    errno = 0;
+    fail_unless(mremap(addr, 0, 0, MREMAP_MAYMOVE) == MAP_FAILED);
+    fail_unless(errno == EINVAL);
+    errno = 0;
+    fail_unless(mremap(addr, pagesize, SIZE_MAX, MREMAP_MAYMOVE) == MAP_FAILED);
+    fail_unless(errno == EINVAL);
+    munmap(addr, pagesize);
 
     fprintf(stdout, " passed\n");
 }
