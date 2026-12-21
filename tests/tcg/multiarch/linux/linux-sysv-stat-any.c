@@ -76,10 +76,21 @@ static int find(int kind, int id, int cmd, void *ds)
     return -1;
 }
 
+/*
+ * Room for any of the structures, aligned as they need: QEMU reads the
+ * guest buffer through its own structure type.
+ */
+union ds {
+    struct semid_ds s;
+    struct msqid_ds m;
+    struct shmid_ds h;
+    char pad[512];
+};
+
 static void test(int mode)
 {
     int ids[3], kind, idx;
-    char ds[3][512], ds2[512];
+    union ds ds[3], ds2;
 
     ids[0] = semget(IPC_PRIVATE, 1, IPC_CREAT | mode);
     ids[1] = msgget(IPC_PRIVATE, IPC_CREAT | mode);
@@ -89,14 +100,14 @@ static void test(int mode)
     for (kind = 0; kind < 3; kind++) {
         assert(kinds[kind].size <= sizeof(ds2));
         /* *_STAT_ANY finds the object even when its mode denies access. */
-        memset(ds[kind], 0xa5, sizeof(ds[kind]));
-        idx = find(kind, ids[kind], kinds[kind].stat_any, ds[kind]);
+        memset(&ds[kind], 0xa5, sizeof(ds[kind]));
+        idx = find(kind, ids[kind], kinds[kind].stat_any, &ds[kind]);
         assert(idx != -1);
         if (mode) {
             /* With read permission, *_STAT_ANY matches *_STAT. */
-            memset(ds2, 0xa5, sizeof(ds2));
-            assert(find(kind, ids[kind], kinds[kind].stat, ds2) == idx);
-            assert(memcmp(ds[kind], ds2, kinds[kind].size) == 0);
+            memset(&ds2, 0xa5, sizeof(ds2));
+            assert(find(kind, ids[kind], kinds[kind].stat, &ds2) == idx);
+            assert(memcmp(&ds[kind], &ds2, kinds[kind].size) == 0);
         }
     }
 
