@@ -181,12 +181,6 @@ void v9fs_string_read(P9Req *req, uint16_t *len, char **string)
     }
 }
 
-typedef struct {
-    uint32_t size;
-    uint8_t id;
-    uint16_t tag;
-} QEMU_PACKED P9Hdr;
-
 P9Req *v9fs_req_init(QVirtio9P *v9p, uint32_t size, uint8_t id,
                      uint16_t tag)
 {
@@ -212,7 +206,14 @@ P9Req *v9fs_req_init(QVirtio9P *v9p, uint32_t size, uint8_t id,
     return req;
 }
 
-void v9fs_req_send(P9Req *req)
+/*
+ * Add the request's virtio descriptors to the virtqueue and make the request
+ * available to the device by writing it into the virtqueue's available
+ * ring, but do not notify the device yet.
+ *
+ * This e.g. allows to schedule multiple 9p requests simultaneously.
+ */
+static void v9fs_req_enqueue(P9Req *req)
 {
     QVirtio9P *v9p = req->v9p;
 
@@ -220,7 +221,15 @@ void v9fs_req_send(P9Req *req)
     req->free_head = qvirtqueue_add(req->qts, v9p->vq, req->t_msg, req->t_size,
                                     false, true);
     qvirtqueue_add(req->qts, v9p->vq, req->r_msg, P9_MAX_SIZE, true, false);
-    qvirtqueue_kick(req->qts, v9p->vdev, v9p->vq, req->free_head);
+    qvirtqueue_enqueue(req->qts, v9p->vdev, v9p->vq, req->free_head);
+}
+
+void v9fs_req_send(P9Req *req)
+{
+    QVirtio9P *v9p = req->v9p;
+
+    v9fs_req_enqueue(req);
+    qvirtqueue_notify(req->qts, v9p->vdev, v9p->vq);
     req->t_off = 0;
 }
 
@@ -253,6 +262,52 @@ void v9fs_req_wait_for_reply(P9Req *req, uint32_t *len)
 
     qvirtio_wait_used_elem(req->qts, v9p->vdev, v9p->vq, req->free_head, len,
                            QVIRTIO_9P_TIMEOUT_US);
+}
+
+/*
+ * Consume the next response that the 9p server makes available on
+ * this client's virtqueue, regardless of the order in which the
+ * related requests were sent or completed.
+ *
+ * Returns a copy of the response's 9p header (size, id, tag).
+ *
+ * Only the response's header is read here, not the entire response body.
+ */
+P9Hdr v9fs_resp_pop_next_hdr(QVirtio9P *v9p)
+{
+    QTestState *qts = global_qtest;
+    uint64_t desc, resp;
+    uint32_t head;
+    uint16_t next, flags;
+    P9Hdr hdr;
+
+    qvirtqueue_wait_next_used(qts, v9p->vq, &head, NULL,
+                              QVIRTIO_9P_TIMEOUT_US);
+
+    /*
+     * Resolve the chain's response buffer: this client always passes
+     * requests as two chained, non-indirect descriptors, of which the
+     * second is the device-writable one (see v9fs_req_enqueue())
+     */
+    desc = v9p->vq->desc + (sizeof(struct vring_desc) * head);
+    flags = qtest_readw(qts, desc + offsetof(struct vring_desc, flags));
+    g_assert(flags & VRING_DESC_F_NEXT);
+    g_assert(!(flags & (VRING_DESC_F_WRITE | VRING_DESC_F_INDIRECT)));
+    next = qtest_readw(qts, desc + offsetof(struct vring_desc, next));
+
+    desc = v9p->vq->desc + (sizeof(struct vring_desc) * next);
+    flags = qtest_readw(qts, desc + offsetof(struct vring_desc, flags));
+    g_assert(flags & VRING_DESC_F_WRITE);
+    g_assert(!(flags & VRING_DESC_F_INDIRECT));
+    resp = qtest_readq(qts, desc);
+
+    qtest_memread(qts, resp, &hdr, sizeof(hdr));
+    hdr.size = ldl_le_p(&hdr.size);
+    hdr.tag = lduw_le_p(&hdr.tag);
+    g_assert_cmpuint(hdr.size, >=, sizeof(hdr));
+    g_assert_cmpuint(hdr.size, <=, P9_MAX_SIZE);
+
+    return hdr;
 }
 
 void v9fs_req_recv(P9Req *req, uint8_t id)
@@ -757,6 +812,7 @@ TLOpenRes v9fs_tlopen(TLOpenOpt opt)
 {
     P9Req *req;
     uint32_t err;
+    bool wait_for_reply = !opt.requestOnly && !opt.noSend;
 
     g_assert(opt.client);
     /* expecting either Rlopen or Rlerror, but obviously not both */
@@ -765,9 +821,13 @@ TLOpenRes v9fs_tlopen(TLOpenOpt opt)
     req = v9fs_req_init(opt.client,  4 + 4, P9_TLOPEN, opt.tag);
     v9fs_uint32_write(req, opt.fid);
     v9fs_uint32_write(req, opt.flags);
-    v9fs_req_send(req);
+    if (opt.noSend) {
+        v9fs_req_enqueue(req);
+    } else {
+        v9fs_req_send(req);
+    }
 
-    if (!opt.requestOnly) {
+    if (wait_for_reply) {
         v9fs_req_wait_for_reply(req, NULL);
         if (opt.expectErr) {
             v9fs_rlerror(req, &err);
@@ -1240,6 +1300,7 @@ TXattrCreateRes v9fs_txattrcreate(TXattrCreateOpt opt)
 {
     P9Req *req;
     uint32_t err;
+    bool wait_for_reply = !opt.requestOnly && !opt.noSend;
 
     g_assert(opt.client);
     g_assert(opt.name);
@@ -1255,10 +1316,14 @@ TXattrCreateRes v9fs_txattrcreate(TXattrCreateOpt opt)
     v9fs_string_write(req, opt.name);
     v9fs_uint64_write(req, opt.size);
     v9fs_uint32_write(req, opt.flags);
-    v9fs_req_send(req);
+    if (opt.noSend) {
+        v9fs_req_enqueue(req);
+    } else {
+        v9fs_req_send(req);
+    }
 
     err = 0;
-    if (!opt.requestOnly) {
+    if (wait_for_reply) {
         v9fs_req_wait_for_reply(req, NULL);
         if (opt.expectErr) {
             v9fs_rlerror(req, &err);
