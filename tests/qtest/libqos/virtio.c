@@ -219,6 +219,9 @@ uint8_t qvirtio_wait_status_byte_no_isr(QTestState *qts, QVirtioDevice *d,
  * @timeout_us: How many microseconds to wait before failing
  *
  * This function waits for the next completed request on the used ring.
+ *
+ * Unlike qvirtqueue_wait_next_used(), this function is not order-agnostic,
+ * instead it assumes the next element to match the expected passed @desc_idx.
  */
 void qvirtio_wait_used_elem(QTestState *qts, QVirtioDevice *d,
                             QVirtQueue *vq,
@@ -235,6 +238,34 @@ void qvirtio_wait_used_elem(QTestState *qts, QVirtioDevice *d,
         if (d->bus->get_queue_isr_status(d, vq) &&
             qvirtqueue_get_buf(qts, vq, &got_desc_idx, len)) {
             g_assert_cmpint(got_desc_idx, ==, desc_idx);
+            return;
+        }
+        g_assert(g_get_monotonic_time() - start_time <= timeout_us);
+    }
+}
+
+/*
+ * qvirtqueue_wait_next_used:
+ * @desc_idx: A pointer that is filled with the vq->desc[] index of the
+ *            consumed element, may be NULL
+ * @len: A pointer that is filled with the length written into the
+ *       buffer (may be NULL)
+ * @timeout_us: How many microseconds to wait before failing
+ *
+ * Wait until the device makes at least one element available in the
+ * virtqueue's used ring, and consume it, no matter to which request it
+ * belongs to.
+ *
+ * This is the order-agnostic counterpart of qvirtio_wait_used_elem().
+ */
+void qvirtqueue_wait_next_used(QTestState *qts, QVirtQueue *vq,
+                               uint32_t *desc_idx, uint32_t *len,
+                               gint64 timeout_us)
+{
+    gint64 start_time = g_get_monotonic_time();
+
+    for (;;) {
+        if (qvirtqueue_get_buf(qts, vq, desc_idx, len)) {
             return;
         }
         g_assert(g_get_monotonic_time() - start_time <= timeout_us);
@@ -396,22 +427,43 @@ void qvirtqueue_set_avail_idx(QTestState *qts, QVirtioDevice *d,
     qvirtio_writew(d, qts, vq->avail + 2, idx);
 }
 
-void qvirtqueue_kick(QTestState *qts, QVirtioDevice *d, QVirtQueue *vq,
-                     uint32_t free_head)
+/*
+ * qvirtqueue_enqueue:
+ * @free_head: head index of descriptor chain to enqueue
+ *
+ * Add the descriptor chain at @free_head to the virtqueue's available
+ * ring, making it visible to the device, but do not notify the device
+ * about it yet (see qvirtqueue_notify()). This allows simultaneously
+ * scheduling multiple requests to the device within one single notification.
+ */
+void qvirtqueue_enqueue(QTestState *qts, QVirtioDevice *d, QVirtQueue *vq,
+                        uint32_t free_head)
 {
     /* vq->avail->idx */
     uint16_t idx = qvirtio_readw(d, qts, vq->avail + 2);
-    /* vq->used->flags */
-    uint16_t flags;
-    /* vq->used->avail_event */
-    uint16_t avail_event;
 
     /* vq->avail->ring[idx % vq->size] */
     qvirtio_writew(d, qts, vq->avail + 4 + (2 * (idx % vq->size)), free_head);
 
     qvirtqueue_set_avail_idx(qts, d, vq, idx + 1);
+}
 
-    /* Must read after idx is updated */
+/*
+ * qvirtqueue_notify:
+ *
+ * Tell the device about pending requests that were already enqueued on this
+ * virtqueue (see qvirtqueue_enqueue()).
+ */
+void qvirtqueue_notify(QTestState *qts, QVirtioDevice *d, QVirtQueue *vq)
+{
+    /* vq->avail->idx of the last enqueued element */
+    uint16_t idx = qvirtio_readw(d, qts, vq->avail + 2) - 1;
+    /* vq->used->flags */
+    uint16_t flags;
+    /* vq->used->avail_event */
+    uint16_t avail_event;
+
+    /* Must read after avail idx was updated (e.g. by qvirtqueue_enqueue()) */
     flags = qvirtio_readw(d, qts, vq->used);
     avail_event = qvirtio_readw(d, qts, vq->used + 4 +
                                 sizeof(struct vring_used_elem) * vq->size);
@@ -421,6 +473,13 @@ void qvirtqueue_kick(QTestState *qts, QVirtioDevice *d, QVirtQueue *vq,
                             (!vq->event || (uint16_t)(idx-avail_event) < 1)) {
         d->bus->virtqueue_kick(d, vq);
     }
+}
+
+void qvirtqueue_kick(QTestState *qts, QVirtioDevice *d, QVirtQueue *vq,
+                     uint32_t free_head)
+{
+    qvirtqueue_enqueue(qts, d, vq, free_head);
+    qvirtqueue_notify(qts, d, vq);
 }
 
 /*
